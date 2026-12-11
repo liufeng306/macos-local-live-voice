@@ -66,11 +66,14 @@ cat > "$PLIST_PATH" << EOF
 </plist>
 EOF
 
-echo "==> 4/4 启动服务..."
+echo "==> 4/4 启动服务并生成「应用程序」图标..."
 launchctl bootout "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+chmod +x "$DIR/build_app.sh"
+"$DIR/build_app.sh"
 
 echo ""
-echo "✅ 安装完成！顶部菜单栏出现 🎙️ 即已就绪。"
+echo "✅ 安装完成！顶部菜单栏出现 🎙️，应用程序中已生成「本地实时语音.app」。"
+echo "   双击「本地实时语音.app」可随时打开图形设置面板调整快捷键、麦克风与停顿时长。"
 echo "   默认快捷键：Control + Shift + R（按一下开始说话，再按一下结束）"
 echo "   首次使用如提示权限，请在「系统设置 → 隐私与安全性」中开启 辅助功能 与 麦克风。"

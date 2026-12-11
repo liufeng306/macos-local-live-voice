@@ -67,6 +67,27 @@ def load_config() -> dict:
     return cfg
 
 
+def save_config(cfg: dict) -> None:
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"保存 config.json 失败: {e}")
+
+
+def list_input_devices() -> list[str]:
+    names = []
+    try:
+        for dev in sd.query_devices():
+            if dev.get("max_input_channels", 0) > 0:
+                name = dev.get("name", "").strip()
+                if name and name not in names:
+                    names.append(name)
+    except Exception:
+        pass
+    return names
+
+
 def parse_hotkey(spec: str) -> tuple[int, bool, bool, bool, bool]:
     parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
     need_ctrl = any(p in ("ctrl", "control") for p in parts)
@@ -415,6 +436,168 @@ class FloatingHUD:
         self.panel.orderOut_(None)
 
 
+class SettingsWindowController(NSObject):
+    """Native macOS visual settings panel so the user can tune everything without code."""
+
+    def initWithApp_(self, app_delegate):
+        self = objc.super(SettingsWindowController, self).init()
+        if self is None:
+            return None
+        self.app_delegate = app_delegate
+        self.window = None
+        self._build_window()
+        return self
+
+    def _build_window(self) -> None:
+        w, h = 440, 340
+        style = (
+            Cocoa.NSWindowStyleMaskTitled
+            | Cocoa.NSWindowStyleMaskClosable
+            | Cocoa.NSWindowStyleMaskMiniaturizable
+        )
+        self.window = Cocoa.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            Cocoa.NSMakeRect(0, 0, w, h),
+            style,
+            Cocoa.NSBackingStoreBuffered,
+            False,
+        )
+        self.window.setTitle_("本地实时语音输入 · 设置面板")
+        self.window.setReleasedWhenClosed_(False)
+        self.window.center()
+
+        cv = self.window.contentView()
+
+        def add_label(text: str, x: float, y: float, width: float = 120, bold: bool = False):
+            lbl = Cocoa.NSTextField.labelWithString_(text)
+            lbl.setFrame_(Cocoa.NSMakeRect(x, y, width, 22))
+            if bold:
+                lbl.setFont_(Cocoa.NSFont.boldSystemFontOfSize_(13.0))
+            cv.addSubview_(lbl)
+            return lbl
+
+        # Title subtitle
+        sub = Cocoa.NSTextField.labelWithString_("纯本地离线实时流式识别 · 自动加标点 · 零上传")
+        sub.setFrame_(Cocoa.NSMakeRect(24, h - 38, w - 48, 20))
+        sub.setFont_(Cocoa.NSFont.systemFontOfSize_(12.0))
+        sub.setTextColor_(Cocoa.NSColor.secondaryLabelColor())
+        cv.addSubview_(sub)
+
+        # Hotkey
+        add_label("触发快捷键：", 24, h - 78)
+        self.hotkey_field = Cocoa.NSTextField.alloc().initWithFrame_(Cocoa.NSMakeRect(136, h - 80, 276, 24))
+        self.hotkey_field.setPlaceholderString_("例如 ctrl+shift+r")
+        cv.addSubview_(self.hotkey_field)
+
+        # Microphone dropdown
+        add_label("优先麦克风：", 24, h - 118)
+        self.mic_popup = Cocoa.NSPopUpButton.alloc().initWithFrame_pullsDown_(
+            Cocoa.NSMakeRect(134, h - 122, 280, 26), False
+        )
+        cv.addSubview_(self.mic_popup)
+
+        # Pause silence slider
+        add_label("停顿加标点：", 24, h - 158)
+        self.silence_slider = Cocoa.NSSlider.alloc().initWithFrame_(Cocoa.NSMakeRect(136, h - 160, 210, 22))
+        self.silence_slider.setMinValue_(0.6)
+        self.silence_slider.setMaxValue_(2.0)
+        self.silence_slider.setTarget_(self)
+        self.silence_slider.setAction_("sliderChanged:")
+        cv.addSubview_(self.silence_slider)
+        self.silence_val_label = add_label("1.05 秒", 354, h - 158, 65)
+
+        # Checkboxes
+        self.chk_direct = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(24, h - 198, 390, 22))
+        self.chk_direct.setButtonType_(Cocoa.NSButtonTypeSwitch)
+        self.chk_direct.setTitle_("边说边直接在当前输入框实时出字（取消则停顿后分段上屏）")
+        cv.addSubview_(self.chk_direct)
+
+        self.chk_hud = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(24, h - 228, 390, 22))
+        self.chk_hud.setButtonType_(Cocoa.NSButtonTypeSwitch)
+        self.chk_hud.setTitle_("录音时在屏幕底部显示「小红点 + 实时音波」提示胶囊")
+        cv.addSubview_(self.chk_hud)
+
+        # Status notice
+        self.tip_label = Cocoa.NSTextField.labelWithString_("提示：点「保存并生效」后无需重启，立刻生效。")
+        self.tip_label.setFrame_(Cocoa.NSMakeRect(24, 62, w - 48, 20))
+        self.tip_label.setFont_(Cocoa.NSFont.systemFontOfSize_(11.5))
+        self.tip_label.setTextColor_(Cocoa.NSColor.secondaryLabelColor())
+        cv.addSubview_(self.tip_label)
+
+        # Buttons
+        btn_toggle = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(24, 18, 130, 32))
+        btn_toggle.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_toggle.setTitle_("开始 / 停止录音")
+        btn_toggle.setTarget_(self)
+        btn_toggle.setAction_("onToggleClick:")
+        cv.addSubview_(btn_toggle)
+
+        btn_save = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(w - 154, 18, 130, 32))
+        btn_save.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_save.setKeyEquivalent_("\r")
+        btn_save.setTitle_("保存并生效")
+        btn_save.setTarget_(self)
+        btn_save.setAction_("onSaveClick:")
+        cv.addSubview_(btn_save)
+
+    def refresh_and_show(self) -> None:
+        cfg = self.app_delegate.cfg
+        self.hotkey_field.setStringValue_(str(cfg.get("hotkey", "ctrl+shift+r")))
+
+        self.mic_popup.removeAllItems()
+        self.mic_popup.addItemWithTitle_("自动（优先 Remote Buddy Mic）")
+        for name in list_input_devices():
+            self.mic_popup.addItemWithTitle_(name)
+        pref = cfg.get("preferred_mic", "")
+        if pref:
+            idx = self.mic_popup.indexOfItemWithTitle_(pref)
+            if idx >= 0:
+                self.mic_popup.selectItemAtIndex_(idx)
+            else:
+                self.mic_popup.addItemWithTitle_(pref)
+                self.mic_popup.selectItemWithTitle_(pref)
+        else:
+            self.mic_popup.selectItemAtIndex_(0)
+
+        sec = float(cfg.get("endpoint_silence_sec", 1.05))
+        self.silence_slider.setDoubleValue_(sec)
+        self.silence_val_label.setStringValue_(f"{sec:.2f} 秒")
+
+        self.chk_direct.setState_(Cocoa.NSControlStateValueOn if cfg.get("live_direct_mode", True) else Cocoa.NSControlStateValueOff)
+        self.chk_hud.setState_(Cocoa.NSControlStateValueOn if cfg.get("show_indicator", True) else Cocoa.NSControlStateValueOff)
+        self.tip_label.setStringValue_("提示：点「保存并生效」后无需重启，立刻生效。")
+
+        Cocoa.NSApp.activateIgnoringOtherApps_(True)
+        self.window.makeKeyAndOrderFront_(None)
+
+    def sliderChanged_(self, sender) -> None:
+        val = round(self.silence_slider.doubleValue(), 2)
+        self.silence_val_label.setStringValue_(f"{val:.2f} 秒")
+
+    def onToggleClick_(self, sender) -> None:
+        self.app_delegate._toggle_recording()
+
+    def onSaveClick_(self, sender) -> None:
+        hotkey = self.hotkey_field.stringValue().strip().lower() or "ctrl+shift+r"
+        mic_title = self.mic_popup.titleOfSelectedItem()
+        preferred_mic = "" if mic_title.startswith("自动（") else mic_title
+        silence_sec = round(float(self.silence_slider.doubleValue()), 2)
+        live_direct = self.chk_direct.state() == Cocoa.NSControlStateValueOn
+        show_hud = self.chk_hud.state() == Cocoa.NSControlStateValueOn
+
+        new_cfg = dict(self.app_delegate.cfg)
+        old_silence = float(new_cfg.get("endpoint_silence_sec", 1.05))
+        new_cfg.update({
+            "hotkey": hotkey,
+            "preferred_mic": preferred_mic,
+            "endpoint_silence_sec": silence_sec,
+            "live_direct_mode": live_direct,
+            "show_indicator": show_hud,
+        })
+        save_config(new_cfg)
+        self.app_delegate.apply_new_config(new_cfg, reload_engine=(abs(silence_sec - old_silence) > 0.01))
+        self.tip_label.setStringValue_("✅ 已保存并立即生效！")
+
+
 class LiveVoiceApp(NSObject):
     def init(self):
         self = objc.super(LiveVoiceApp, self).init()
@@ -424,6 +607,7 @@ class LiveVoiceApp(NSObject):
         self.hotkey_spec = parse_hotkey(self.cfg.get("hotkey", "ctrl+shift+r"))
         self.engine = None
         self.hud = None
+        self.settings_wc = None
         self.recording = False
         self.show_hud = bool(self.cfg.get("show_indicator", True))
         self.live_direct_mode = bool(self.cfg.get("live_direct_mode", True))
@@ -442,7 +626,14 @@ class LiveVoiceApp(NSObject):
 
     def applicationDidFinishLaunching_(self, notification) -> None:
         self.hud = FloatingHUD()
+        self.settings_wc = SettingsWindowController.alloc().initWithApp_(self)
         self._setup_menubar()
+
+        # SIGUSR1 opens the Settings Panel (used when user double-clicks the .app icon)
+        def _on_sigusr1(signum, frame):
+            self.ui_queue.put(("open_settings", None))
+
+        signal.signal(signal.SIGUSR1, _on_sigusr1)
 
         # Load models in background so menubar appears immediately
         threading.Thread(target=self._init_models, daemon=True).start()
@@ -474,6 +665,12 @@ class LiveVoiceApp(NSObject):
         toggle_item.setTarget_(self)
         menu.addItem_(toggle_item)
 
+        settings_item = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "打开设置面板…", "menuOpenSettings:", ","
+        )
+        settings_item.setTarget_(self)
+        menu.addItem_(settings_item)
+
         self.menu_mode = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "✓ 边说边直接进框（无浮窗）", "menuSwitchMode:", ""
         )
@@ -499,13 +696,13 @@ class LiveVoiceApp(NSObject):
 
     def _start_hotkey_tap(self) -> None:
         mask = Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
-        target_kc, need_ctrl, need_shift, need_opt, need_cmd = self.hotkey_spec
 
         def callback(proxy, event_type, event, refcon):
             if event_type == Quartz.kCGEventTapDisabledByTimeout:
                 Quartz.CGEventTapEnable(tap, True)
                 return event
             if event_type == Quartz.kCGEventKeyDown:
+                target_kc, need_ctrl, need_shift, need_opt, need_cmd = self.hotkey_spec
                 keycode = Quartz.CGEventGetIntegerValueField(
                     event, Quartz.kCGKeyboardEventKeycode
                 )
@@ -565,6 +762,21 @@ class LiveVoiceApp(NSObject):
     def menuToggle_(self, sender) -> None:
         self._toggle_recording()
 
+    def menuOpenSettings_(self, sender) -> None:
+        if self.settings_wc is not None:
+            self.settings_wc.refresh_and_show()
+
+    def apply_new_config(self, new_cfg: dict, reload_engine: bool = False) -> None:
+        self.cfg = new_cfg
+        self.hotkey_spec = parse_hotkey(new_cfg.get("hotkey", "ctrl+shift+r"))
+        self.live_direct_mode = bool(new_cfg.get("live_direct_mode", True))
+        self.show_hud = bool(new_cfg.get("show_indicator", True))
+        title = "✓ 边说边直接进框（无浮窗）" if self.live_direct_mode else "✓ 停顿分段进框（无浮窗）"
+        self.menu_mode.setTitle_(title)
+        log(f"配置已热更新: hotkey={new_cfg.get('hotkey')}, mic={new_cfg.get('preferred_mic') or 'auto'}, silence={new_cfg.get('endpoint_silence_sec')}s")
+        if reload_engine:
+            threading.Thread(target=self._init_models, daemon=True).start()
+
     def menuSwitchMode_(self, sender) -> None:
         self.live_direct_mode = not self.live_direct_mode
         title = "✓ 边说边直接进框（无浮窗）" if self.live_direct_mode else "✓ 停顿分段进框（无浮窗）"
@@ -593,6 +805,9 @@ class LiveVoiceApp(NSObject):
                 self.menu_status.setTitle_("缺少辅助功能权限，快捷键未生效")
             elif kind == "toggle":
                 self._toggle_recording()
+            elif kind == "open_settings":
+                if self.settings_wc is not None:
+                    self.settings_wc.refresh_and_show()
             elif kind == "hud_level":
                 if self.recording and self.show_hud:
                     self.hud.set_level(payload)
