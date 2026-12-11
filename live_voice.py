@@ -7,15 +7,21 @@
 - 100% 本地离线运行，零联网、零上传
 """
 
+import ast
 import glob
+import html
 import json
+import operator
 import os
 import queue
 import re
 import signal
+import ssl
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -36,12 +42,155 @@ DEBOUNCE_SEC = 0.35
 
 DEFAULT_CONFIG = {
     "hotkey": "ctrl+shift+r",
+    "assistant_hotkey": "ctrl+shift+space",
     "preferred_mic": "",
     "endpoint_silence_sec": 1.05,
     "show_indicator": True,
     "live_direct_mode": True,
+    "auto_polish": True,
+    "custom_replacements": {},
     "num_threads": 6,
 }
+
+DEFAULT_REPLACEMENTS = {
+    "欧拉玛": "Ollama",
+    "GitUp": "GitHub",
+    "gitup": "GitHub",
+    "A P P": "App",
+    "A I": "AI",
+    "睡一下": "试一下",
+    "打到我想要": "达到我想要",
+    "豆猫输入法": "豆包输入法",
+}
+
+
+def polish_spoken_text(text: str, custom_rules: dict | None = None) -> str:
+    """Zero-RAM local text polisher: removes Chinese fillers, stutters, and common ASR homophones."""
+    if not text:
+        return ""
+    s = text.strip()
+    # 1. Normalize spaced English acronyms like "A P P" -> "App", "A P I" -> "API"
+    s = re.sub(r"\bA\s+P\s+P\b", "App", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bA\s+P\s+I\b", "API", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bA\s+I\b", "AI", s, flags=re.IGNORECASE)
+
+    # 2. Apply built-in and user custom replacements
+    rules = dict(DEFAULT_REPLACEMENTS)
+    if isinstance(custom_rules, dict):
+        rules.update(custom_rules)
+    for src, dst in rules.items():
+        if src:
+            s = s.replace(src, dst)
+
+    # 3. Strip leading/standalone spoken fillers
+    s = re.sub(r"^(?:[呃嗯啊哦哎]\s*[，,。.]?\s*)+", "", s)
+    s = re.sub(r"([，。？！])\s*(?:[呃嗯啊]\s*[，,]?\s*)+", r"\1", s)
+    s = re.sub(r"(?:就是说|然后呢|怎么说呢)[，,]?", "", s)
+
+    # 4. Collapse accidental adjacent stutter repeats (2~4 CJK chars repeated twice)
+    s = re.sub(r"([\u4e00-\u9fff]{2,4})\1", r"\1", s)
+    s = re.sub(r"(这个|那个|就是|然后|可以|应该|需要|问题)\s*[，,]?\s*\1", r"\1", s)
+
+    # 5. Clean duplicate / stray punctuation
+    s = re.sub(r"[，,]{2,}", "，", s)
+    s = re.sub(r"[。.]{2,}", "。", s)
+    s = re.sub(r"，。", "。", s)
+    s = re.sub(r"^[,，。、]+", "", s)
+    return normalize_chinese_punct(s)
+
+
+def safe_eval_math(expr: str) -> str | None:
+    """Safely evaluate basic arithmetic expressions locally."""
+    cleaned = expr.strip().replace("×", "*").replace("÷", "/").replace("（", "(").replace("）", ")")
+    if not re.fullmatch(r"[0-9\.\+\-\*/\(\)\s%]+", cleaned):
+        return None
+    ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Mod: operator.mod,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+    }
+
+    def _eval(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.operand))
+        raise ValueError("unsupported")
+
+    try:
+        val = _eval(ast.parse(cleaned, mode="eval").body)
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)
+        elif isinstance(val, float):
+            val = round(val, 6)
+        return f"{cleaned} = {val}"
+    except Exception:
+        return None
+
+
+def free_web_search(query: str, max_results: int = 5) -> list[dict]:
+    """Free keyless web search using Bing/DuckDuckGo HTML endpoints (Python stdlib only)."""
+    q = query.strip()
+    if not q:
+        return []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    ctx = ssl.create_default_context()
+
+    def _clean(raw: str) -> str:
+        txt = re.sub(r"<[^>]+>", "", raw)
+        return re.sub(r"\s+", " ", html.unescape(txt)).strip()
+
+    # 1. Try Bing HTML (fast & reliable in China and globally)
+    try:
+        url = f"https://cn.bing.com/search?q={urllib.parse.quote(q)}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+        blocks = re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', page, flags=re.S)
+        results = []
+        for b in blocks:
+            m_title = re.search(r"<h2[^>]*>.*?<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>", b, flags=re.S)
+            if not m_title:
+                continue
+            link = html.unescape(m_title.group(1))
+            title = _clean(m_title.group(2))
+            m_snip = re.search(r"<p[^>]*>(.*?)</p>", b, flags=re.S)
+            snippet = _clean(m_snip.group(1)) if m_snip else ""
+            if title:
+                results.append({"title": title, "snippet": snippet, "url": link})
+            if len(results) >= max_results:
+                break
+        if results:
+            return results
+    except Exception as e:
+        log(f"Bing 搜索回退: {e}")
+
+    # 2. Fallback: DuckDuckGo HTML
+    try:
+        url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(q)}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+        titles = re.findall(r'class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', page, flags=re.S)
+        snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|div)>', page, flags=re.S)
+        results = []
+        for idx, (link, raw_t) in enumerate(titles[:max_results]):
+            title = _clean(raw_t)
+            snippet = _clean(snips[idx]) if idx < len(snips) else ""
+            results.append({"title": title, "snippet": snippet, "url": html.unescape(link)})
+        return results
+    except Exception as e:
+        log(f"DuckDuckGo 搜索失败: {e}")
+        return []
 
 MAC_KEYCODES = {
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
@@ -290,6 +439,7 @@ class SpeechEngine:
             decoding_method="greedy_search",
             provider="cpu",
         )
+        self.cfg = cfg
         self.punct = None
         punct_files = find_punct_files()
         if punct_files:
@@ -323,6 +473,8 @@ class SpeechEngine:
         # Ensure natural pause punctuation when segment finishes
         if is_final and text and text[-1] not in "，。？！、；：,.?!;:":
             text += "。" if len(text) >= 8 else "，"
+        if self.cfg.get("auto_polish", True):
+            text = polish_spoken_text(text, self.cfg.get("custom_replacements"))
         return text
 
 
@@ -449,7 +601,7 @@ class SettingsWindowController(NSObject):
         return self
 
     def _build_window(self) -> None:
-        w, h = 440, 340
+        w, h = 440, 385
         style = (
             Cocoa.NSWindowStyleMaskTitled
             | Cocoa.NSWindowStyleMaskClosable
@@ -516,6 +668,11 @@ class SettingsWindowController(NSObject):
         self.chk_hud.setTitle_("录音时在屏幕底部显示「小红点 + 实时音波」提示胶囊")
         cv.addSubview_(self.chk_hud)
 
+        self.chk_polish = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(24, h - 258, 390, 22))
+        self.chk_polish.setButtonType_(Cocoa.NSButtonTypeSwitch)
+        self.chk_polish.setTitle_("开启语音自动润色（零内存去口水词、去口吃、修正易错字）")
+        cv.addSubview_(self.chk_polish)
+
         # Status notice
         self.tip_label = Cocoa.NSTextField.labelWithString_("提示：点「保存并生效」后无需重启，立刻生效。")
         self.tip_label.setFrame_(Cocoa.NSMakeRect(24, 62, w - 48, 20))
@@ -524,14 +681,21 @@ class SettingsWindowController(NSObject):
         cv.addSubview_(self.tip_label)
 
         # Buttons
-        btn_toggle = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(24, 18, 130, 32))
+        btn_toggle = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(24, 18, 118, 32))
         btn_toggle.setBezelStyle_(Cocoa.NSBezelStyleRounded)
         btn_toggle.setTitle_("开始 / 停止录音")
         btn_toggle.setTarget_(self)
         btn_toggle.setAction_("onToggleClick:")
         cv.addSubview_(btn_toggle)
 
-        btn_save = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(w - 154, 18, 130, 32))
+        btn_assist = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(150, 18, 128, 32))
+        btn_assist.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_assist.setTitle_("💬 迷你小对话框")
+        btn_assist.setTarget_(self)
+        btn_assist.setAction_("onOpenAssistantClick:")
+        cv.addSubview_(btn_assist)
+
+        btn_save = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(w - 144, 18, 120, 32))
         btn_save.setBezelStyle_(Cocoa.NSBezelStyleRounded)
         btn_save.setKeyEquivalent_("\r")
         btn_save.setTitle_("保存并生效")
@@ -564,6 +728,7 @@ class SettingsWindowController(NSObject):
 
         self.chk_direct.setState_(Cocoa.NSControlStateValueOn if cfg.get("live_direct_mode", True) else Cocoa.NSControlStateValueOff)
         self.chk_hud.setState_(Cocoa.NSControlStateValueOn if cfg.get("show_indicator", True) else Cocoa.NSControlStateValueOff)
+        self.chk_polish.setState_(Cocoa.NSControlStateValueOn if cfg.get("auto_polish", True) else Cocoa.NSControlStateValueOff)
         self.tip_label.setStringValue_("提示：点「保存并生效」后无需重启，立刻生效。")
 
         Cocoa.NSApp.activateIgnoringOtherApps_(True)
@@ -576,6 +741,9 @@ class SettingsWindowController(NSObject):
     def onToggleClick_(self, sender) -> None:
         self.app_delegate._toggle_recording()
 
+    def onOpenAssistantClick_(self, sender) -> None:
+        self.app_delegate.menuOpenAssistant_(None)
+
     def onSaveClick_(self, sender) -> None:
         hotkey = self.hotkey_field.stringValue().strip().lower() or "ctrl+shift+r"
         mic_title = self.mic_popup.titleOfSelectedItem()
@@ -583,6 +751,7 @@ class SettingsWindowController(NSObject):
         silence_sec = round(float(self.silence_slider.doubleValue()), 2)
         live_direct = self.chk_direct.state() == Cocoa.NSControlStateValueOn
         show_hud = self.chk_hud.state() == Cocoa.NSControlStateValueOn
+        auto_polish = self.chk_polish.state() == Cocoa.NSControlStateValueOn
 
         new_cfg = dict(self.app_delegate.cfg)
         old_silence = float(new_cfg.get("endpoint_silence_sec", 1.05))
@@ -592,10 +761,170 @@ class SettingsWindowController(NSObject):
             "endpoint_silence_sec": silence_sec,
             "live_direct_mode": live_direct,
             "show_indicator": show_hud,
+            "auto_polish": auto_polish,
         })
         save_config(new_cfg)
         self.app_delegate.apply_new_config(new_cfg, reload_engine=(abs(silence_sec - old_silence) > 0.01))
         self.tip_label.setStringValue_("✅ 已保存并立即生效！")
+
+
+class MiniAssistantController(NSObject):
+    """Lightweight built-in assistant dialog: keyless free web search + local text polish + quick math."""
+
+    def initWithApp_(self, app_delegate):
+        self = objc.super(MiniAssistantController, self).init()
+        if self is None:
+            return None
+        self.app_delegate = app_delegate
+        self.window = None
+        self.last_top_url = ""
+        self._build_window()
+        return self
+
+    def _build_window(self) -> None:
+        w, h = 560, 440
+        style = (
+            Cocoa.NSWindowStyleMaskTitled
+            | Cocoa.NSWindowStyleMaskClosable
+            | Cocoa.NSWindowStyleMaskMiniaturizable
+            | Cocoa.NSWindowStyleMaskResizable
+        )
+        self.window = Cocoa.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            Cocoa.NSMakeRect(0, 0, w, h),
+            style,
+            Cocoa.NSBackingStoreBuffered,
+            False,
+        )
+        self.window.setTitle_("本地实时语音 · 迷你小对话框（免费免 Key）")
+        self.window.setReleasedWhenClosed_(False)
+        self.window.setLevel_(Cocoa.NSFloatingWindowLevel)
+        self.window.center()
+
+        cv = self.window.contentView()
+
+        tip = Cocoa.NSTextField.labelWithString_("点下方输入框后可直接按遥控器语音键说话，或键盘输入（支持免费联网查资料、本地润色、算式速算）：")
+        tip.setFrame_(Cocoa.NSMakeRect(18, h - 34, w - 36, 18))
+        tip.setFont_(Cocoa.NSFont.systemFontOfSize_(11.5))
+        tip.setTextColor_(Cocoa.NSColor.secondaryLabelColor())
+        cv.addSubview_(tip)
+
+        self.input_field = Cocoa.NSTextField.alloc().initWithFrame_(Cocoa.NSMakeRect(18, h - 68, w - 36, 28))
+        self.input_field.setPlaceholderString_("说点什么或输入问题，例如：今天金价多少 / 1280*0.85 / 粘贴一段话点润色…")
+        self.input_field.setFont_(Cocoa.NSFont.systemFontOfSize_(14.0))
+        cv.addSubview_(self.input_field)
+
+        # Action row
+        btn_search = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(18, h - 108, 126, 30))
+        btn_search.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_search.setKeyEquivalent_("\r")
+        btn_search.setTitle_("🌐 免费搜网页")
+        btn_search.setTarget_(self)
+        btn_search.setAction_("onSearchClick:")
+        cv.addSubview_(btn_search)
+
+        btn_polish = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(152, h - 108, 114, 30))
+        btn_polish.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_polish.setTitle_("✨ 本地润色")
+        btn_polish.setTarget_(self)
+        btn_polish.setAction_("onPolishClick:")
+        cv.addSubview_(btn_polish)
+
+        btn_open_url = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(274, h - 108, 134, 30))
+        btn_open_url.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_open_url.setTitle_("🔗 浏览器打开首条")
+        btn_open_url.setTarget_(self)
+        btn_open_url.setAction_("onOpenTopUrl:")
+        cv.addSubview_(btn_open_url)
+
+        btn_copy = Cocoa.NSButton.alloc().initWithFrame_(Cocoa.NSMakeRect(w - 134, h - 108, 116, 30))
+        btn_copy.setBezelStyle_(Cocoa.NSBezelStyleRounded)
+        btn_copy.setTitle_("📋 复制结果")
+        btn_copy.setTarget_(self)
+        btn_copy.setAction_("onCopyResult:")
+        cv.addSubview_(btn_copy)
+
+        # Scrollable output view
+        scroll = Cocoa.NSScrollView.alloc().initWithFrame_(Cocoa.NSMakeRect(18, 18, w - 36, h - 138))
+        scroll.setHasVerticalScroller_(True)
+        scroll.setBorderType_(Cocoa.NSBezelBorder)
+        scroll.setAutoresizingMask_(Cocoa.NSViewWidthSizable | Cocoa.NSViewHeightSizable)
+
+        self.output_view = Cocoa.NSTextView.alloc().initWithFrame_(Cocoa.NSMakeRect(0, 0, w - 54, h - 142))
+        self.output_view.setEditable_(True)
+        self.output_view.setFont_(Cocoa.NSFont.systemFontOfSize_(13.5))
+        self.output_view.setString_(
+            "就绪！使用小贴士：\n"
+            "1. 在上方输入或语音说出想查的内容，回车或点「🌐 免费搜网页」即可免 API Key 联网检索摘要；\n"
+            "2. 输入算式（如 1280 * 0.85）回车可秒出本地计算结果；\n"
+            "3. 输入口语文字点「✨ 本地润色」，零内存自动去口水词、去口吃、修常用错字并加标点。"
+        )
+        scroll.setDocumentView_(self.output_view)
+        cv.addSubview_(scroll)
+
+    def show_panel(self) -> None:
+        Cocoa.NSApp.activateIgnoringOtherApps_(True)
+        self.window.makeKeyAndOrderFront_(None)
+        self.window.makeFirstResponder_(self.input_field)
+
+    def set_output(self, text: str) -> None:
+        self.output_view.setString_(text)
+
+    def onPolishClick_(self, sender) -> None:
+        raw = self.input_field.stringValue().strip()
+        if not raw:
+            self.set_output("请先在上方输入框说一句话或输入需要润色的文字。")
+            return
+        if self.app_delegate.engine is not None:
+            polished = self.app_delegate.engine.add_punctuation(raw, is_final=True)
+            polished = polish_spoken_text(polished, self.app_delegate.cfg.get("custom_replacements"))
+        else:
+            polished = polish_spoken_text(raw, self.app_delegate.cfg.get("custom_replacements"))
+        self.set_output(f"【润色结果】\n{polished}")
+
+    def onSearchClick_(self, sender) -> None:
+        q = self.input_field.stringValue().strip()
+        if not q:
+            self.set_output("请先输入或语音说出要查询的内容。")
+            return
+        math_res = safe_eval_math(q)
+        if math_res:
+            self.set_output(f"【本地速算】\n{math_res}")
+            return
+        self.set_output(f"正在免费联网查询：「{q}」…")
+
+        def _worker():
+            items = free_web_search(q, max_results=5)
+            if not items:
+                msg = f"未查到「{q}」的网页摘要（请检查网络连接，或点下方按钮直接在浏览器搜索）。"
+                top_url = f"https://cn.bing.com/search?q={urllib.parse.quote(q)}"
+            else:
+                lines = [f"【联网查询：{q}】\n"]
+                for i, it in enumerate(items, 1):
+                    lines.append(f"{i}. {it['title']}")
+                    if it.get("snippet"):
+                        lines.append(f"   {it['snippet']}")
+                    lines.append(f"   {it['url']}\n")
+                msg = "\n".join(lines)
+                top_url = items[0]["url"]
+            self.app_delegate.ui_queue.put(("assistant_result", (msg, top_url)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def onOpenTopUrl_(self, sender) -> None:
+        url_str = self.last_top_url
+        if not url_str:
+            q = self.input_field.stringValue().strip()
+            if q:
+                url_str = f"https://cn.bing.com/search?q={urllib.parse.quote(q)}"
+        if url_str:
+            Cocoa.NSWorkspace.sharedWorkspace().openURL_(Cocoa.NSURL.URLWithString_(url_str))
+
+    def onCopyResult_(self, sender) -> None:
+        txt = self.output_view.string()
+        if txt:
+            pb = Cocoa.NSPasteboard.generalPasteboard()
+            pb.clearContents()
+            pb.setString_forType_(txt, Cocoa.NSPasteboardTypeString)
 
 
 class LiveVoiceApp(NSObject):
@@ -605,9 +934,11 @@ class LiveVoiceApp(NSObject):
             return None
         self.cfg = load_config()
         self.hotkey_spec = parse_hotkey(self.cfg.get("hotkey", "ctrl+shift+r"))
+        self.assistant_hotkey_spec = parse_hotkey(self.cfg.get("assistant_hotkey", "ctrl+shift+space"))
         self.engine = None
         self.hud = None
         self.settings_wc = None
+        self.assistant_wc = None
         self.recording = False
         self.show_hud = bool(self.cfg.get("show_indicator", True))
         self.live_direct_mode = bool(self.cfg.get("live_direct_mode", True))
@@ -627,6 +958,7 @@ class LiveVoiceApp(NSObject):
     def applicationDidFinishLaunching_(self, notification) -> None:
         self.hud = FloatingHUD()
         self.settings_wc = SettingsWindowController.alloc().initWithApp_(self)
+        self.assistant_wc = MiniAssistantController.alloc().initWithApp_(self)
         self._setup_menubar()
 
         # SIGUSR1 opens the Settings Panel (used when user double-clicks the .app icon)
@@ -664,6 +996,12 @@ class LiveVoiceApp(NSObject):
         )
         toggle_item.setTarget_(self)
         menu.addItem_(toggle_item)
+
+        assistant_item = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "💬 打开迷你小对话框… (Ctrl+Shift+Space)", "menuOpenAssistant:", ""
+        )
+        assistant_item.setTarget_(self)
+        menu.addItem_(assistant_item)
 
         settings_item = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "打开设置面板…", "menuOpenSettings:", ","
@@ -723,6 +1061,16 @@ class LiveVoiceApp(NSObject):
                         self.last_toggle_ts = now
                         self.ui_queue.put(("toggle", None))
                     return None  # Swallow hotkey so active app doesn't see it
+                akc, actrl, ashift, aopt, acmd = self.assistant_hotkey_spec
+                if (
+                    keycode == akc
+                    and has_ctrl == actrl
+                    and has_shift == ashift
+                    and has_cmd == acmd
+                    and has_opt == aopt
+                ):
+                    self.ui_queue.put(("open_assistant", None))
+                    return None
             return event
 
         tap = None
@@ -766,11 +1114,18 @@ class LiveVoiceApp(NSObject):
         if self.settings_wc is not None:
             self.settings_wc.refresh_and_show()
 
+    def menuOpenAssistant_(self, sender) -> None:
+        if self.assistant_wc is not None:
+            self.assistant_wc.show_panel()
+
     def apply_new_config(self, new_cfg: dict, reload_engine: bool = False) -> None:
         self.cfg = new_cfg
         self.hotkey_spec = parse_hotkey(new_cfg.get("hotkey", "ctrl+shift+r"))
+        self.assistant_hotkey_spec = parse_hotkey(new_cfg.get("assistant_hotkey", "ctrl+shift+space"))
         self.live_direct_mode = bool(new_cfg.get("live_direct_mode", True))
         self.show_hud = bool(new_cfg.get("show_indicator", True))
+        if self.engine is not None:
+            self.engine.cfg = new_cfg
         title = "✓ 边说边直接进框（无浮窗）" if self.live_direct_mode else "✓ 停顿分段进框（无浮窗）"
         self.menu_mode.setTitle_(title)
         log(f"配置已热更新: hotkey={new_cfg.get('hotkey')}, mic={new_cfg.get('preferred_mic') or 'auto'}, silence={new_cfg.get('endpoint_silence_sec')}s")
@@ -808,6 +1163,14 @@ class LiveVoiceApp(NSObject):
             elif kind == "open_settings":
                 if self.settings_wc is not None:
                     self.settings_wc.refresh_and_show()
+            elif kind == "open_assistant":
+                if self.assistant_wc is not None:
+                    self.assistant_wc.show_panel()
+            elif kind == "assistant_result":
+                msg, top_url = payload
+                if self.assistant_wc is not None:
+                    self.assistant_wc.last_top_url = top_url
+                    self.assistant_wc.set_output(msg)
             elif kind == "hud_level":
                 if self.recording and self.show_hud:
                     self.hud.set_level(payload)

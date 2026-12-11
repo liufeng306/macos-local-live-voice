@@ -1,8 +1,11 @@
 {
   "hotkey": "ctrl+shift+r",
+  "assistant_hotkey": "ctrl+shift+space",
   "preferred_mic": "",
   "endpoint_silence_sec": 1.05,
   "show_indicator": true,
   "live_direct_mode": true,
+  "auto_polish": true,
+  "custom_replacements": {},
   "num_threads": 6
 }
