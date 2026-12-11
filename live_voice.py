@@ -175,8 +175,37 @@ def resample_to_16k(samples: np.ndarray, src_rate: int) -> np.ndarray:
     return np.interp(x_new, x_old, samples).astype(np.float32)
 
 
+def is_safe_to_inject() -> bool:
+    """Block Cmd+V / Backspace when Finder/Desktop is focused outside a text input field."""
+    try:
+        front = Cocoa.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if front and front.bundleIdentifier() == "com.apple.finder":
+            # Only allow injection in Finder if actually focused on a text field (rename / search)
+            import ctypes
+            from ApplicationServices import (
+                AXUIElementCreateSystemWide,
+                AXUIElementCopyAttributeValue,
+            )
+            sys_elem = AXUIElementCreateSystemWide()
+            err, focused = AXUIElementCopyAttributeValue(sys_elem, "AXFocusedUIElement", None)
+            if err != 0 or focused is None:
+                return False
+            err2, role = AXUIElementCopyAttributeValue(focused, "AXRole", None)
+            if err2 != 0 or role not in ("AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"):
+                return False
+    except Exception:
+        # Fallback: if Finder is frontmost and AX check fails, stay safe and skip
+        try:
+            front = Cocoa.NSWorkspace.sharedWorkspace().frontmostApplication()
+            if front and front.bundleIdentifier() == "com.apple.finder":
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def send_backspaces(count: int) -> None:
-    if count <= 0:
+    if count <= 0 or not is_safe_to_inject():
         return
     src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
     for _ in range(count):
@@ -189,7 +218,7 @@ def send_backspaces(count: int) -> None:
 
 def paste_text_raw(text: str) -> None:
     """Paste text into frontmost app via NSPasteboard + Cmd+V (caller manages clipboard restore)."""
-    if not text:
+    if not text or not is_safe_to_inject():
         return
     pb = Cocoa.NSPasteboard.generalPasteboard()
     pb.clearContents()
