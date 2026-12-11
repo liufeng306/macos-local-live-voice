@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""
+本地实时离线语音输入工具 (macOS Apple Silicon)
+- 流式实时出字（浮窗毫秒级可见，不抢当前输入框焦点）
+- 停顿自动加中文标点并实时分段上屏（不抖光标、不吞字）
+- 对接 Remote Buddy / T1 遥控器语音键（Control + Shift + R 点按开关）
+- 100% 本地离线运行，零联网、零上传
+"""
+
+import glob
+import json
+import os
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import sherpa_onnx
+import sounddevice as sd
+
+import Cocoa
+import objc
+import Quartz
+from Foundation import NSObject, NSTimer
+
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+CONFIG_PATH = BASE_DIR / "config.json"
+
+TARGET_SAMPLE_RATE = 16000
+DEBOUNCE_SEC = 0.35
+
+DEFAULT_CONFIG = {
+    "hotkey": "ctrl+shift+r",
+    "preferred_mic": "",
+    "endpoint_silence_sec": 1.05,
+    "show_indicator": True,
+    "live_direct_mode": True,
+    "num_threads": 6,
+}
+
+MAC_KEYCODES = {
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+    "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29, "o": 31,
+    "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
+    "space": 49, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+    "f13": 105, "f14": 107, "f15": 113, "f16": 106, "f17": 64, "f18": 79, "f19": 80,
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                user_cfg = json.load(f)
+            if isinstance(user_cfg, dict):
+                cfg.update(user_cfg)
+        except Exception as e:
+            log(f"读取 config.json 失败，使用默认配置: {e}")
+    return cfg
+
+
+def parse_hotkey(spec: str) -> tuple[int, bool, bool, bool, bool]:
+    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
+    need_ctrl = any(p in ("ctrl", "control") for p in parts)
+    need_shift = "shift" in parts
+    need_opt = any(p in ("opt", "option", "alt") for p in parts)
+    need_cmd = any(p in ("cmd", "command", "meta") for p in parts)
+    key_parts = [p for p in parts if p not in ("ctrl", "control", "shift", "opt", "option", "alt", "cmd", "command", "meta")]
+    key_name = key_parts[-1] if key_parts else "r"
+    keycode = MAC_KEYCODES.get(key_name, 15)
+    return keycode, need_ctrl, need_shift, need_opt, need_cmd
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def find_asr_files() -> dict:
+    asr_dirs = sorted(MODELS_DIR.glob("sherpa-onnx-*streaming*"))
+    if not asr_dirs:
+        raise FileNotFoundError(f"未找到流式语音模型目录: {MODELS_DIR}")
+    d = asr_dirs[0]
+
+    def pick(pattern: str) -> str:
+        cands = sorted(d.glob(pattern))
+        # Prefer int8
+        int8 = [c for c in cands if "int8" in c.name]
+        chosen = int8[0] if int8 else (cands[0] if cands else None)
+        if not chosen:
+            raise FileNotFoundError(f"模型目录缺少 {pattern}: {d}")
+        return str(chosen)
+
+    return {
+        "dir": str(d),
+        "encoder": pick("encoder*.onnx"),
+        "decoder": pick("decoder*.onnx"),
+        "joiner": pick("joiner*.onnx"),
+        "tokens": pick("tokens.txt"),
+    }
+
+
+def find_punct_files() -> dict | None:
+    p_dirs = sorted(MODELS_DIR.glob("sherpa-onnx-punct-*"))
+    if not p_dirs:
+        return None
+    d = p_dirs[0]
+    models = sorted(d.glob("model*.onnx"))
+    int8 = [m for m in models if "int8" in m.name]
+    chosen = int8[0] if int8 else (models[0] if models else None)
+    if not chosen:
+        return None
+    return {"dir": str(d), "model": str(chosen)}
+
+
+def normalize_chinese_punct(text: str) -> str:
+    text = text.strip()
+    if not text:
+        return ""
+    # Normalize ASCII punctuation adjacent to CJK characters to full-width
+    text = re.sub(r"(?<=[\u4e00-\u9fff]),\s*", "，", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\.\s*", "。", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\?\s*", "？", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])!\s*", "！", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff]);\s*", "；", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff]):\s*", "：", text)
+    # Remove spaces between CJK characters and after CJK punctuation
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+    text = re.sub(r"(?<=[，。？！、；：])\s+", "", text)
+    text = re.sub(r"\s+(?=[，。？！、；：])", "", text)
+    return text
+
+
+def has_punctuation(text: str) -> bool:
+    return bool(re.search(r"[，。？！、；：,.?!;:]", text))
+
+
+def pick_input_device(preferred_mic: str = "") -> tuple[int | None, str, int]:
+    """Pick preferred mic (or Remote Buddy Mic if connected), otherwise system default."""
+    try:
+        devices = sd.query_devices()
+        targets = [preferred_mic] if preferred_mic else ["Remote Buddy"]
+        for target in targets:
+            if not target:
+                continue
+            for idx, dev in enumerate(devices):
+                name = dev.get("name", "")
+                if dev.get("max_input_channels", 0) > 0 and target.lower() in name.lower():
+                    sr = int(dev.get("default_samplerate") or 48000)
+                    return idx, name, sr
+        default_idx = sd.default.device[0]
+        if default_idx is not None and default_idx >= 0:
+            dev = devices[default_idx]
+            sr = int(dev.get("default_samplerate") or 48000)
+            return default_idx, dev.get("name", "Default"), sr
+    except Exception as e:
+        log(f"查询麦克风失败，使用系统默认: {e}")
+    return None, "System Default", 48000
+
+
+def resample_to_16k(samples: np.ndarray, src_rate: int) -> np.ndarray:
+    if src_rate == TARGET_SAMPLE_RATE or len(samples) == 0:
+        return samples.astype(np.float32, copy=False)
+    dst_len = max(1, int(round(len(samples) * TARGET_SAMPLE_RATE / src_rate)))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, dst_len, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+def send_backspaces(count: int) -> None:
+    if count <= 0:
+        return
+    src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    for _ in range(count):
+        down = Quartz.CGEventCreateKeyboardEvent(src, 51, True)   # Delete/Backspace
+        up = Quartz.CGEventCreateKeyboardEvent(src, 51, False)
+        Quartz.CGEventPost(Quartz.kCGAnnotatedSessionEventTap, down)
+        Quartz.CGEventPost(Quartz.kCGAnnotatedSessionEventTap, up)
+        time.sleep(0.006)
+
+
+def paste_text_raw(text: str) -> None:
+    """Paste text into frontmost app via NSPasteboard + Cmd+V (caller manages clipboard restore)."""
+    if not text:
+        return
+    pb = Cocoa.NSPasteboard.generalPasteboard()
+    pb.clearContents()
+    pb.setString_forType_(text, Cocoa.NSPasteboardTypeString)
+
+    src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    down = Quartz.CGEventCreateKeyboardEvent(src, 9, True)
+    Quartz.CGEventSetFlags(down, Quartz.kCGEventFlagMaskCommand)
+    up = Quartz.CGEventCreateKeyboardEvent(src, 9, False)
+    Quartz.CGEventSetFlags(up, Quartz.kCGEventFlagMaskCommand)
+    Quartz.CGEventPost(Quartz.kCGAnnotatedSessionEventTap, down)
+    Quartz.CGEventPost(Quartz.kCGAnnotatedSessionEventTap, up)
+    time.sleep(0.015)
+
+
+def apply_live_diff(prev_text: str, new_text: str) -> None:
+    """Minimal diff edit directly inside the active input box."""
+    if prev_text == new_text:
+        return
+    lcp = 0
+    max_len = min(len(prev_text), len(new_text))
+    while lcp < max_len and prev_text[lcp] == new_text[lcp]:
+        lcp += 1
+    del_count = len(prev_text) - lcp
+    add_text = new_text[lcp:]
+    if del_count > 0:
+        send_backspaces(del_count)
+    if add_text:
+        paste_text_raw(add_text)
+
+
+class SpeechEngine:
+    def __init__(self, cfg: dict) -> None:
+        asr_files = find_asr_files()
+        log(f"加载本地流式语音模型: {asr_files['dir']}")
+        self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+            tokens=asr_files["tokens"],
+            encoder=asr_files["encoder"],
+            decoder=asr_files["decoder"],
+            joiner=asr_files["joiner"],
+            num_threads=int(cfg.get("num_threads", 6)),
+            sample_rate=TARGET_SAMPLE_RATE,
+            feature_dim=80,
+            enable_endpoint_detection=True,
+            rule1_min_trailing_silence=2.2,
+            rule2_min_trailing_silence=float(cfg.get("endpoint_silence_sec", 1.05)),
+            rule3_min_utterance_length=25.0,
+            decoding_method="greedy_search",
+            provider="cpu",
+        )
+        self.punct = None
+        punct_files = find_punct_files()
+        if punct_files:
+            log(f"加载本地中文标点模型: {punct_files['dir']}")
+            cfg = sherpa_onnx.OfflinePunctuationConfig(
+                model=sherpa_onnx.OfflinePunctuationModelConfig(
+                    ct_transformer=punct_files["model"],
+                    num_threads=2,
+                    debug=False,
+                    provider="cpu",
+                )
+            )
+            self.punct = sherpa_onnx.OfflinePunctuation(cfg)
+        log("本地模型全部加载完成")
+
+    def add_punctuation(self, text: str, is_final: bool = False) -> str:
+        text = normalize_chinese_punct(text)
+        if not text:
+            return ""
+        # Run ct-transformer when streaming ASR produced no punctuation
+        if self.punct is not None and not has_punctuation(text):
+            raw_no_punct = re.sub(r"[，。？！、；：,.?!;:]", "", text)
+            if len(raw_no_punct) >= 3:
+                try:
+                    puncted = self.punct.add_punctuation(raw_no_punct)
+                    puncted = normalize_chinese_punct(puncted)
+                    if puncted:
+                        text = puncted
+                except Exception as e:
+                    log(f"标点模型处理异常: {e}")
+        # Ensure natural pause punctuation when segment finishes
+        if is_final and text and text[-1] not in "，。？！、；：,.?!;:":
+            text += "。" if len(text) >= 8 else "，"
+        return text
+
+
+class FloatingHUD:
+    """Minimalist Apple-style floating indicator: tiny red dot + live animated waveform bars."""
+
+    def __init__(self) -> None:
+        self.width = 56
+        self.height = 24
+        self.bar_layers = []
+        self.bar_weights = [0.45, 0.85, 1.0, 0.75, 0.40]
+        self.phase = 0.0
+
+        screen = Cocoa.NSScreen.mainScreen().visibleFrame()
+        x = screen.origin.x + (screen.size.width - self.width) / 2
+        y = screen.origin.y + 32
+
+        style = (
+            Cocoa.NSWindowStyleMaskBorderless
+            | Cocoa.NSWindowStyleMaskNonactivatingPanel
+        )
+        self.panel = Cocoa.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            Cocoa.NSMakeRect(x, y, self.width, self.height),
+            style,
+            Cocoa.NSBackingStoreBuffered,
+            False,
+        )
+        self.panel.setLevel_(Cocoa.NSFloatingWindowLevel)
+        self.panel.setOpaque_(False)
+        self.panel.setBackgroundColor_(Cocoa.NSColor.clearColor())
+        self.panel.setHasShadow_(True)
+        self.panel.setIgnoresMouseEvents_(True)
+        self.panel.setCollectionBehavior_(
+            Cocoa.NSWindowCollectionBehaviorCanJoinAllSpaces
+            | Cocoa.NSWindowCollectionBehaviorFullScreenAuxiliary
+        )
+
+        content = Cocoa.NSView.alloc().initWithFrame_(
+            Cocoa.NSMakeRect(0, 0, self.width, self.height)
+        )
+        content.setWantsLayer_(True)
+        root = content.layer()
+        root.setBackgroundColor_(
+            Cocoa.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                0.08, 0.09, 0.11, 0.86
+            ).CGColor()
+        )
+        root.setCornerRadius_(12.0)
+        root.setBorderWidth_(0.8)
+        root.setBorderColor_(
+            Cocoa.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                1.0, 1.0, 1.0, 0.16
+            ).CGColor()
+        )
+
+        # Tiny 6px Apple-red dot on the left
+        dot = Quartz.CALayer.layer()
+        dot.setFrame_(Cocoa.NSMakeRect(10, 9, 6, 6))
+        dot.setCornerRadius_(3.0)
+        dot.setBackgroundColor_(
+            Cocoa.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                1.0, 0.23, 0.19, 1.0
+            ).CGColor()
+        )
+        root.addSublayer_(dot)
+
+        # 5 crisp minimalist vertical waveform bars on the right
+        bar_x0 = 23
+        bar_w = 2.2
+        bar_gap = 4.6
+        for i in range(5):
+            bar = Quartz.CALayer.layer()
+            h = 4.0
+            bar.setFrame_(Cocoa.NSMakeRect(bar_x0 + i * bar_gap, (self.height - h) / 2, bar_w, h))
+            bar.setCornerRadius_(1.1)
+            bar.setBackgroundColor_(
+                Cocoa.NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.96, 0.97, 1.0, 0.92
+                ).CGColor()
+            )
+            root.addSublayer_(bar)
+            self.bar_layers.append((bar, bar_x0 + i * bar_gap, bar_w))
+
+        self.panel.setContentView_(content)
+
+    def show(self, status: str = "", text: str = "") -> None:
+        screen = Cocoa.NSScreen.mainScreen().visibleFrame()
+        x = screen.origin.x + (screen.size.width - self.width) / 2
+        y = screen.origin.y + 32
+        self.panel.setFrameOrigin_(Cocoa.NSMakePoint(x, y))
+        self.set_level(0.05)
+        self.panel.orderFrontRegardless()
+
+    def set_level(self, level: float) -> None:
+        import math
+        self.phase += 0.55
+        amp = min(1.0, max(0.0, level))
+        Quartz.CATransaction.begin()
+        Quartz.CATransaction.setDisableActions_(True)
+        for i, (bar, bx, bw) in enumerate(self.bar_layers):
+            wave = 0.5 + 0.5 * math.sin(self.phase + i * 1.15)
+            h = 3.5 + (11.0 * amp * self.bar_weights[i] * (0.45 + 0.55 * wave))
+            h = max(3.5, min(14.5, h))
+            bar.setFrame_(Cocoa.NSMakeRect(bx, (self.height - h) / 2.0, bw, h))
+        Quartz.CATransaction.commit()
+
+    def update(self, status: str = "", text: str = "") -> None:
+        pass
+
+    def hide(self) -> None:
+        self.panel.orderOut_(None)
+
+
+class LiveVoiceApp(NSObject):
+    def init(self):
+        self = objc.super(LiveVoiceApp, self).init()
+        if self is None:
+            return None
+        self.cfg = load_config()
+        self.hotkey_spec = parse_hotkey(self.cfg.get("hotkey", "ctrl+shift+r"))
+        self.engine = None
+        self.hud = None
+        self.recording = False
+        self.show_hud = bool(self.cfg.get("show_indicator", True))
+        self.live_direct_mode = bool(self.cfg.get("live_direct_mode", True))
+        self.saved_clipboard = None
+        self.audio_queue: queue.Queue = queue.Queue()
+        self.ui_queue: queue.Queue = queue.Queue()
+        self.stream = None
+        self.worker_thread = None
+        self.stop_event = threading.Event()
+        self.last_toggle_ts = 0.0
+        self.collected_segments: list[str] = []
+        self.status_item = None
+        self.menu_status = None
+        self.menu_mode = None
+        return self
+
+    def applicationDidFinishLaunching_(self, notification) -> None:
+        self.hud = FloatingHUD()
+        self._setup_menubar()
+
+        # Load models in background so menubar appears immediately
+        threading.Thread(target=self._init_models, daemon=True).start()
+
+        # Start global CGEventTap for Ctrl+Shift+R
+        threading.Thread(target=self._start_hotkey_tap, daemon=True).start()
+
+        # Poll UI queue on main thread every 15ms
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            0.015, self, "pollUI:", None, True
+        )
+
+    def _setup_menubar(self) -> None:
+        bar = Cocoa.NSStatusBar.systemStatusBar()
+        self.status_item = bar.statusItemWithLength_(Cocoa.NSVariableStatusItemLength)
+        self.status_item.button().setTitle_("⏳")
+
+        menu = Cocoa.NSMenu.alloc().init()
+        self.menu_status = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "正在加载本地模型…", None, ""
+        )
+        self.menu_status.setEnabled_(False)
+        menu.addItem_(self.menu_status)
+        menu.addItem_(Cocoa.NSMenuItem.separatorItem())
+
+        toggle_item = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "开始 / 结束语音输入 (Ctrl+Shift+R)", "menuToggle:", ""
+        )
+        toggle_item.setTarget_(self)
+        menu.addItem_(toggle_item)
+
+        self.menu_mode = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "✓ 边说边直接进框（无浮窗）", "menuSwitchMode:", ""
+        )
+        self.menu_mode.setTarget_(self)
+        menu.addItem_(self.menu_mode)
+
+        menu.addItem_(Cocoa.NSMenuItem.separatorItem())
+        quit_item = Cocoa.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "退出本地语音输入", "menuQuit:", "q"
+        )
+        quit_item.setTarget_(self)
+        menu.addItem_(quit_item)
+
+        self.status_item.setMenu_(menu)
+
+    def _init_models(self) -> None:
+        try:
+            self.engine = SpeechEngine(self.cfg)
+            self.ui_queue.put(("ready", None))
+        except Exception as e:
+            log(f"模型加载失败: {e}")
+            self.ui_queue.put(("error", str(e)))
+
+    def _start_hotkey_tap(self) -> None:
+        mask = Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+        target_kc, need_ctrl, need_shift, need_opt, need_cmd = self.hotkey_spec
+
+        def callback(proxy, event_type, event, refcon):
+            if event_type == Quartz.kCGEventTapDisabledByTimeout:
+                Quartz.CGEventTapEnable(tap, True)
+                return event
+            if event_type == Quartz.kCGEventKeyDown:
+                keycode = Quartz.CGEventGetIntegerValueField(
+                    event, Quartz.kCGKeyboardEventKeycode
+                )
+                flags = Quartz.CGEventGetFlags(event)
+                has_ctrl = bool(flags & Quartz.kCGEventFlagMaskControl)
+                has_shift = bool(flags & Quartz.kCGEventFlagMaskShift)
+                has_cmd = bool(flags & Quartz.kCGEventFlagMaskCommand)
+                has_opt = bool(flags & Quartz.kCGEventFlagMaskAlternate)
+                if (
+                    keycode == target_kc
+                    and has_ctrl == need_ctrl
+                    and has_shift == need_shift
+                    and has_cmd == need_cmd
+                    and has_opt == need_opt
+                ):
+                    now = time.monotonic()
+                    if now - self.last_toggle_ts >= DEBOUNCE_SEC:
+                        self.last_toggle_ts = now
+                        self.ui_queue.put(("toggle", None))
+                    return None  # Swallow hotkey so active app doesn't see it
+            return event
+
+        tap = None
+        prompted = False
+        while tap is None:
+            tap = Quartz.CGEventTapCreate(
+                Quartz.kCGSessionEventTap,
+                Quartz.kCGHeadInsertEventTap,
+                Quartz.kCGEventTapOptionDefault,
+                mask,
+                callback,
+                None,
+            )
+            if tap is None:
+                if not prompted:
+                    prompted = True
+                    log("等待授予辅助功能权限（授予后将自动生效）…")
+                    self.ui_queue.put(("tap_failed", None))
+                    try:
+                        import ctypes
+                        app_svc = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+                        app_svc.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+                        app_svc.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+                        opts = Cocoa.NSDictionary.dictionaryWithObject_forKey_(True, "AXTrustedCheckOptionPrompt")
+                        app_svc.AXIsProcessTrustedWithOptions(objc.pyobjc_id(opts))
+                    except Exception:
+                        pass
+                time.sleep(2.0)
+        log("全局快捷键监听已启动 (Control + Shift + R)")
+        self.ui_queue.put(("ready", None))
+        source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+        loop = Quartz.CFRunLoopGetCurrent()
+        Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
+        Quartz.CGEventTapEnable(tap, True)
+        Quartz.CFRunLoopRun()
+
+    def menuToggle_(self, sender) -> None:
+        self._toggle_recording()
+
+    def menuSwitchMode_(self, sender) -> None:
+        self.live_direct_mode = not self.live_direct_mode
+        title = "✓ 边说边直接进框（无浮窗）" if self.live_direct_mode else "✓ 停顿分段进框（无浮窗）"
+        self.menu_mode.setTitle_(title)
+        log(f"切换上屏模式: live_direct_mode={self.live_direct_mode}")
+
+    def menuQuit_(self, sender) -> None:
+        if self.recording:
+            self._stop_recording(paste_remaining=False)
+        Cocoa.NSApp.terminate_(None)
+
+    def pollUI_(self, timer) -> None:
+        while True:
+            try:
+                kind, payload = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if kind == "ready":
+                self.status_item.button().setTitle_("🎙️")
+                self.menu_status.setTitle_("就绪 · 按遥控器语音键或 Ctrl+Shift+R")
+            elif kind == "error":
+                self.status_item.button().setTitle_("⚠️")
+                self.menu_status.setTitle_(f"模型加载失败: {payload}")
+            elif kind == "tap_failed":
+                self.menu_status.setTitle_("缺少辅助功能权限，快捷键未生效")
+            elif kind == "toggle":
+                self._toggle_recording()
+            elif kind == "hud_level":
+                if self.recording and self.show_hud:
+                    self.hud.set_level(payload)
+            elif kind == "hud_update":
+                status, text = payload
+                if self.recording and self.show_hud:
+                    self.hud.update(status, text)
+            elif kind == "live_diff":
+                prev_text, new_text = payload
+                apply_live_diff(prev_text, new_text)
+            elif kind == "paste":
+                paste_text_raw(payload)
+            elif kind == "stopped":
+                if self.show_hud:
+                    self.hud.hide()
+                self._restore_clipboard()
+                self.status_item.button().setTitle_("🎙️")
+                self.menu_status.setTitle_("就绪 · 按遥控器语音键或 Ctrl+Shift+R")
+
+    def _toggle_recording(self) -> None:
+        if self.engine is None:
+            log("模型尚未加载完成，忽略触发")
+            return
+        if self.recording:
+            self._stop_recording(paste_remaining=True)
+        else:
+            self._start_recording()
+
+    def _save_clipboard(self) -> None:
+        try:
+            pb = Cocoa.NSPasteboard.generalPasteboard()
+            self.saved_clipboard = pb.stringForType_(Cocoa.NSPasteboardTypeString)
+        except Exception:
+            self.saved_clipboard = None
+
+    def _restore_clipboard(self) -> None:
+        saved = self.saved_clipboard
+        self.saved_clipboard = None
+        if saved is None:
+            return
+
+        def _do():
+            time.sleep(0.25)
+            try:
+                pb = Cocoa.NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                pb.setString_forType_(saved, Cocoa.NSPasteboardTypeString)
+            except Exception:
+                pass
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _start_recording(self) -> None:
+        self.recording = True
+        self.stop_event.clear()
+        self.collected_segments = []
+        self._save_clipboard()
+        while not self.audio_queue.empty():
+            try:
+                self.audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self.status_item.button().setTitle_("🔴")
+        mode_desc = "边说边进框" if self.live_direct_mode else "停顿分段进框"
+        self.menu_status.setTitle_(f"正在录音 ({mode_desc})")
+        if self.show_hud:
+            self.hud.show(f"🔴 正在聆听（{mode_desc}）", "请开始说话…")
+
+        self.worker_thread = threading.Thread(target=self._recognition_loop, daemon=True)
+        self.worker_thread.start()
+
+    def _stop_recording(self, paste_remaining: bool = True) -> None:
+        if not self.recording:
+            return
+        self.recording = False
+        self.stop_event.set()
+        log("停止录音")
+
+    def _recognition_loop(self) -> None:
+        dev_idx, dev_name, src_sr = pick_input_device(self.cfg.get("preferred_mic", ""))
+        log(f"开始录音 | 麦克风: {dev_name} (idx={dev_idx}, sr={src_sr})")
+
+        recognizer = self.engine.recognizer
+        rec_stream = recognizer.create_stream()
+
+        def audio_cb(indata, frames, time_info, status):
+            if status:
+                pass
+            mono = indata[:, 0].copy() if indata.ndim > 1 else indata.copy()
+            self.audio_queue.put(mono)
+
+        try:
+            with sd.InputStream(
+                device=dev_idx,
+                channels=1,
+                samplerate=src_sr,
+                dtype="float32",
+                blocksize=int(src_sr * 0.04),
+                callback=audio_cb,
+            ):
+                committed_in_box = ""
+                last_partial = ""
+                last_push_ts = 0.0
+                while not self.stop_event.is_set():
+                    try:
+                        chunk = self.audio_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+
+                    rms = float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0
+                    self.ui_queue.put(("hud_level", min(1.0, rms * 14.0)))
+                    samples_16k = resample_to_16k(chunk, src_sr)
+                    rec_stream.accept_waveform(TARGET_SAMPLE_RATE, samples_16k)
+
+                    while recognizer.is_ready(rec_stream):
+                        recognizer.decode_stream(rec_stream)
+
+                    partial = normalize_chinese_punct(recognizer.get_result(rec_stream))
+                    now = time.monotonic()
+                    if partial and partial != last_partial:
+                        last_partial = partial
+                        if self.live_direct_mode and (now - last_push_ts >= 0.06):
+                            self.ui_queue.put(("live_diff", (committed_in_box, partial)))
+                            committed_in_box = partial
+                            last_push_ts = now
+
+                    if recognizer.is_endpoint(rec_stream):
+                        if partial:
+                            final_seg = self.engine.add_punctuation(partial, is_final=True)
+                            log(f"[停顿分段] {final_seg}")
+                            if self.live_direct_mode:
+                                self.ui_queue.put(("live_diff", (committed_in_box, final_seg)))
+                            else:
+                                self.ui_queue.put(("paste", final_seg))
+                            self.collected_segments.append(final_seg)
+                        committed_in_box = ""
+                        last_partial = ""
+                        recognizer.reset(rec_stream)
+
+                # Flush remaining audio after stop
+                tail_silence = np.zeros(int(TARGET_SAMPLE_RATE * 0.4), dtype=np.float32)
+                rec_stream.accept_waveform(TARGET_SAMPLE_RATE, tail_silence)
+                rec_stream.input_finished()
+                while recognizer.is_ready(rec_stream):
+                    recognizer.decode_stream(rec_stream)
+
+                tail = normalize_chinese_punct(recognizer.get_result(rec_stream))
+                if tail:
+                    final_tail = self.engine.add_punctuation(tail, is_final=True)
+                    log(f"[结束尾段] {final_tail}")
+                    if self.live_direct_mode:
+                        self.ui_queue.put(("live_diff", (committed_in_box, final_tail)))
+                    else:
+                        self.ui_queue.put(("paste", final_tail))
+                elif committed_in_box:
+                    final_tail = self.engine.add_punctuation(committed_in_box, is_final=True)
+                    if final_tail != committed_in_box:
+                        self.ui_queue.put(("live_diff", (committed_in_box, final_tail)))
+        except Exception as e:
+            log(f"录音/识别异常: {e}")
+        finally:
+            self.ui_queue.put(("stopped", None))
+
+
+def main() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    app = Cocoa.NSApplication.sharedApplication()
+    app.setActivationPolicy_(Cocoa.NSApplicationActivationPolicyAccessory)
+    delegate = LiveVoiceApp.alloc().init()
+    app.setDelegate_(delegate)
+    log("本地实时语音输入程序启动")
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

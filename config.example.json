@@ -1,0 +1,8 @@
+{
+  "hotkey": "ctrl+shift+r",
+  "preferred_mic": "",
+  "endpoint_silence_sec": 1.05,
+  "show_indicator": true,
+  "live_direct_mode": true,
+  "num_threads": 6
+}
